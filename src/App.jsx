@@ -56,45 +56,88 @@ function derivativeNpv(cashFlows, rate) {
   }, 0);
 }
 
-function bisectionRoot(cashFlows, left, right) {
-  let fl = npvAtRate(cashFlows, left);
-  const fr = npvAtRate(cashFlows, right);
-  if (!Number.isFinite(fl) || !Number.isFinite(fr) || fl * fr > 0) return null;
+// For x = 1+r > 0, x^n NPV(r) is a polynomial in descending powers
+// with the cash flows as coefficients. Multiplication preserves multiplicity.
+function irrRoots(cashFlows, minRate = -0.95, maxRate = 2) {
+  if (!(minRate > -1 && minRate <= maxRate && Number.isFinite(maxRate))) return [];
+  const c = cashFlows.map((v) => safeNumber(v));
+  while (c.length && c[c.length - 1] === 0) c.pop();
+  const first = c.findIndex((v) => v !== 0);
+  if (first < 0 || first === c.length - 1) return []; // no isolated roots
+  return isolate(c.slice(first));
 
-  let lo = left;
-  let hi = right;
-  for (let i = 0; i < 100; i += 1) {
-    const mid = (lo + hi) / 2;
-    const fm = npvAtRate(cashFlows, mid);
-    if (!Number.isFinite(fm)) return null;
-    if (Math.abs(fm) < 1e-8) return mid;
-    if (fl * fm <= 0) {
-      hi = mid;
-    } else {
-      lo = mid;
-      fl = fm;
+  function isolate(coeffs) {
+    const n = coeffs.length - 1;
+    let changes = 0;
+    let sign = Math.sign(coeffs[0]);
+    for (const a of coeffs) {
+      if (a !== 0 && Math.sign(a) !== sign) {
+        changes++;
+        sign = Math.sign(a);
+      }
     }
+    if (!changes) return [];
+    const scale = Math.max(...coeffs.map(Math.abs));
+    const p = coeffs.map((a) => a / scale);
+
+    // Descartes' rule gives at most one positive root for one sign change.
+    // Otherwise, derivative roots partition the range into monotone pieces.
+    const critical = changes === 1 ? [] :
+      isolate(p.slice(0, n).map((a, i) => a * (n - i)));
+    const knots = [minRate, ...critical.map((root) => root.rate), maxRate];
+    const roots = [];
+
+    // Only allow roundoff at endpoints and critical points. During bisection
+    // use the sign, since even a small residual can imply a large rate error.
+    function signAt(rate, atKnot) {
+      const x = 1 + rate;
+      let value = p[0], magnitude = Math.abs(value);
+      for (let i = 1; i <= n; i++) {
+        value = value * x + p[i];
+        magnitude = magnitude * x + Math.abs(p[i]);
+      }
+      if (atKnot && Math.abs(value) <= 4 * n * Number.EPSILON * magnitude) return 0;
+      return Math.sign(value);
+    }
+
+    let leftSign;
+    for (let i = 0; i < knots.length; i++) {
+      const rate = knots[i];
+      if (i && rate === knots[i - 1]) continue;
+      const rightSign = signAt(rate, true);
+      if (rightSign === 0) {
+        const stationary = critical.find((root) => root.rate === rate);
+        roots.push({ rate, multiplicity: 1 + (stationary?.multiplicity ?? 0) });
+      } else if (i && leftSign * rightSign < 0) {
+        let lo = knots[i - 1], hi = rate;
+        for (let j = 0; j < 80; j++) {
+          const mid = (lo + hi) / 2;
+          if (mid === lo || mid === hi) break;
+          const s = signAt(mid, false);
+          if (s === 0) { lo = hi = mid; break; }
+          if (s === leftSign) lo = mid;
+          else hi = mid;
+        }
+        const r = (lo + hi) / 2;
+        roots.push({ rate: Math.abs(r) < 1e-15 ? 0 : r, multiplicity: 1 });
+      }
+      leftSign = rightSign;
+    }
+    return roots;
   }
-  return (lo + hi) / 2;
 }
 
-function findIrrs(cashFlows, minRate = -0.95, maxRate = 2) {
-  const roots = [];
-  const steps = 1400;
-  let priorRate = minRate;
-  let priorValue = npvAtRate(cashFlows, priorRate);
+function findIrrs(cashFlows, minRate, maxRate) {
+  return irrRoots(cashFlows, minRate, maxRate).map((root) => root.rate);
+}
 
-  for (let i = 1; i <= steps; i += 1) {
-    const rate = minRate + ((maxRate - minRate) * i) / steps;
-    const value = npvAtRate(cashFlows, rate);
-    if (Number.isFinite(priorValue) && Number.isFinite(value) && priorValue * value < 0) {
-      const root = bisectionRoot(cashFlows, priorRate, rate);
-      if (root !== null && !roots.some((x) => Math.abs(x - root) < 1e-4)) roots.push(root);
-    }
-    priorRate = rate;
-    priorValue = value;
+// Increase precision only when distinct rates would have identical labels.
+function irrLabels(rates) {
+  for (let digits = 1; digits <= 12; digits++) {
+    const labels = rates.map((r) => (100 * r).toFixed(digits) + "%");
+    if (new Set(labels).size === rates.length) return labels;
   }
-  return roots;
+  return rates.map((r) => (100 * r) + "%");
 }
 
 function moneyMultiple(cashFlows) {
@@ -117,7 +160,7 @@ function pickDisplayedIncrementalIrr(irrs) {
   if (irrs.length === 1) return { value: irrs[0], multiple: false };
   const positive = irrs.filter((r) => r > 0).sort((a, b) => a - b);
   const chosen = positive.length ? positive[0] : [...irrs].sort((a, b) => Math.abs(a) - Math.abs(b))[0];
-  return { value: chosen, multiple: true };
+  return { value: chosen, multiple: true, label: irrLabels(irrs)[irrs.indexOf(chosen)] };
 }
 
 function niceStep(rawStep) {
@@ -179,13 +222,16 @@ function makeStats(cashFlows, rate) {
   const value = npvAtRate(cashFlows, rate);
   const slope = derivativeNpv(cashFlows, rate);
   const duration = value !== 0 && Number.isFinite(value) && Number.isFinite(slope) ? -(slope / Math.abs(value)) * 0.01 : NaN;
-  return { npv: value, slope, duration, irrs: findIrrs(cashFlows), multiple: moneyMultiple(cashFlows) };
+  const roots = irrRoots(cashFlows);
+  const irrs = roots.map((root) => root.rate);
+  const touches = irrLabels(irrs).filter((_, i) => roots[i].multiplicity % 2 === 0);
+  return { npv: value, slope, duration, irrs, touches, multiple: moneyMultiple(cashFlows) };
 }
 
 function formatIrrList(irrs) {
   if (!irrs.length) return "no IRR";
   if (irrs.length === 1) return pct.format(irrs[0]);
-  return `${irrs.map((r) => pct.format(r)).join(", ")} — multiple IRRs`;
+  return `${irrLabels(irrs).join(", ")} — multiple IRRs`;
 }
 
 function runSelfTests() {
@@ -193,6 +239,18 @@ function runSelfTests() {
   console.assert(close(npvAtRate([-100, 110], 0.1), 0), "NPV test failed");
   console.assert(close(moneyMultiple([-100, 50, 75]), 1.25), "Multiple of money test failed");
   console.assert(findIrrs([-100, 110]).some((r) => close(r, 0.1, 1e-4)), "IRR test failed");
+  const checkRates = (flows, expected) => {
+    const rates = findIrrs(flows);
+    console.assert(rates.length === expected.length && rates.every((r, i) => close(r, expected[i], 1e-9)), "IRR regression", flows, rates);
+  };
+  checkRates([-100, 220, -121], [0.1]);
+  checkRates([-100, 220, -120.999999], [0.0999, 0.1001]);
+  checkRates([-100, 220, -121.000001], []);
+  checkRates([-1000, 3400, -3850, 1452], [0.1, 0.2]);
+  checkRates([-100, 305, -15], [-0.95, 2]);
+  checkRates([0, 0, 0], []);
+  console.assert(irrRoots([-100, 220, -121])[0]?.multiplicity === 2, "Double root");
+  console.assert(irrRoots([-1000, 3300, -3630, 1331])[0]?.multiplicity === 3, "Triple root");
   console.assert(close(presentValueCashFlows([100, 110], 0.1)[1], 100), "PV timeline test failed");
   console.assert(close(incrementalCashFlows([-100, 60], [-50, 40])[0], -50), "Incremental CF test failed");
   console.assert(pickDisplayedIncrementalIrr([-0.2, 0.1, 0.3]).value === 0.1, "Displayed incremental IRR test failed");
@@ -258,6 +316,20 @@ function NpvChart({ dataA, dataB, compare, selectedRate, statsA, statsB, minRate
   const yScale = pathA.yScale;
   const zeroY = yScale(0);
   const zeroX = xScale(0);
+  const visibleRates = statsA.irrs.filter((r) => r * 100 >= domain.xMin - 1e-10 && r * 100 <= domain.xMax + 1e-10);
+  const labels = irrLabels(visibleRates);
+  const labelBelow = zeroY < pad.top + 36;
+  const groups = [];
+  visibleRates.forEach((r, i) => {
+    const x = xScale(100 * r);
+    const last = groups[groups.length - 1];
+    if (last && x - last.right < 76) {
+      last.right = x;
+      last.labels.push(labels[i]);
+    } else {
+      groups.push({ left: x, right: x, labels: [labels[i]] });
+    }
+  });
   const selectedX = xScale(clamp(selectedRate * 100, domain.xMin, domain.xMax));
   const selectedYA = yScale(clamp(statsA.npv, domain.yMin, domain.yMax));
   const selectedYB = yScale(clamp(statsB.npv, domain.yMin, domain.yMax));
@@ -303,13 +375,20 @@ function NpvChart({ dataA, dataB, compare, selectedRate, statsA, statsB, minRate
         <text x={labelX} y={labelYA + 15} textAnchor="middle" className="selectedLabel strong">{formatCurrency(statsA.npv)}</text>
         <text x={selectedX} y={height - pad.bottom + 18} textAnchor="middle" className="selectedLabel">r</text>
         <text x={selectedX} y={height - pad.bottom + 33} textAnchor="middle" className="selectedLabel strong">{pct.format(selectedRate)}</text>
-        {!compare && statsA.irrs.filter((r) => r * 100 >= domain.xMin && r * 100 <= domain.xMax).map((r, i) => (
-          <g key={`irra-${i}`}>
-            <circle cx={xScale(r * 100)} cy={zeroY} r="5" className="irrDot" />
-            <text x={clamp(xScale(r * 100), pad.left + 34, width - pad.right - 34)} y={zeroY - 22} textAnchor="middle" className="irrText">IRR A</text>
-            <text x={clamp(xScale(r * 100), pad.left + 34, width - pad.right - 34)} y={zeroY - 7} textAnchor="middle" className="irrText strong">{pct.format(r)}</text>
-          </g>
+        {!compare && visibleRates.map((r, i) => (
+          <circle key={i} cx={xScale(r * 100)} cy={zeroY} r="5" className="irrDot"><title>{labels[i]}</title></circle>
         ))}
+        {!compare && groups.map(({ left, right, labels }, i) => {
+          const line = labels.join(", ");
+          const half = Math.min(72, 4 * line.length + 8);
+          const x = clamp((left + right) / 2, pad.left + half, width - pad.right - half);
+          return (
+            <g key={i} transform={`translate(${x},${zeroY + (labelBelow ? 18 : -22)})`} className="irrText" textAnchor="middle">
+              <text>IRR A</text>
+              <text y="15" className="irrText strong">{line.length > 16 ? labels.length + " rates" : line}</text>
+            </g>
+          );
+        })}
         <text x={(pad.left + width - pad.right) / 2} y={height - 6} textAnchor="middle" className="axisTitle">Discount rate</text>
         <text x="18" y={height / 2} transform={`rotate(-90 18 ${height / 2})`} textAnchor="middle" className="axisTitle">NPV</text>
       </svg>
@@ -383,16 +462,16 @@ function TeachingNotes({ compare, presetNameA, presetNameB, statsA, statsB, sele
   const noteA = presetTeachingNote(presetNameA, statsA, "Project A");
   const noteB = presetTeachingNote(presetNameB, statsB, "Project B");
   if (compare) {
-    const crossover = displayedIncrementalIrr.value === null
-      ? "no crossover rate in the search range"
-      : pct.format(displayedIncrementalIrr.value) + (displayedIncrementalIrr.multiple ? " (multiple crossovers exist)" : "");
+    const equality = displayedIncrementalIrr.value === null
+      ? "No equal-NPV rate in the search range"
+      : (displayedIncrementalIrr.label ?? pct.format(displayedIncrementalIrr.value)) + (displayedIncrementalIrr.multiple ? " (multiple equal-NPV rates)" : "");
     return (
       <div className="notes">
         <p><strong>Project A:</strong> {noteA.description}</p>
         <p><strong>Project B:</strong> {noteB.description}</p>
         <p><strong>Outcome at r = {pct.format(selectedRate)}:</strong> NPV A is {formatCurrency(statsA.npv)}, NPV B is {formatCurrency(statsB.npv)}, so ΔNPV = A − B is {formatCurrency(statsA.npv - statsB.npv)}.</p>
-        <p><strong>Incremental IRR:</strong> The crossover rate is {crossover}.</p>
-        <p className="callout">For mutually exclusive projects, choose using ΔNPV at the appropriate cost of capital. Incremental IRR is a diagnostic for where the ranking changes.</p>
+        <p><strong>Incremental IRR:</strong> {equality}.</p>
+        <p className="callout">For mutually exclusive projects, choose using ΔNPV at the appropriate cost of capital. An incremental IRR means the projects have equal NPV. If the profiles touch without crossing, their ranking stays the same.</p>
       </div>
     );
   }
@@ -401,6 +480,7 @@ function TeachingNotes({ compare, presetNameA, presetNameB, statsA, statsB, sele
       <p><strong>{noteA.title}:</strong> {noteA.description}</p>
       <p>{noteA.interpretation}</p>
       <p><strong>Outcome at r = {pct.format(selectedRate)}:</strong> {noteA.outcome}</p>
+      {statsA.touches.length > 0 && <p>At {statsA.touches.join(", ")}, NPV touches zero without changing sign. Each such rate counts as one distinct IRR.</p>}
       <p className="callout">{noteA.takeaway}</p>
     </div>
   );
@@ -601,9 +681,9 @@ export default function App() {
           <section className="mainPanel">
             <div className="metrics">
               <Metric title="NPV A" value={formatCurrency(statsA.npv)} sub={`r = ${pct.format(selectedRate)}`} />
-              <Metric title={compare ? "NPV B" : "IRR A"} value={compare ? formatCurrency(statsB.npv) : (statsA.irrs.length ? statsA.irrs.map((r) => pct.format(r)).join(", ") : "None")} sub={compare ? `r = ${pct.format(selectedRate)}` : "Search range: -95% to 200%"} />
+              <Metric title={compare ? "NPV B" : "IRR A"} value={compare ? formatCurrency(statsB.npv) : (statsA.irrs.length ? irrLabels(statsA.irrs).join(", ") : "None")} sub={compare ? `r = ${pct.format(selectedRate)}` : "Search range: -95% to 200%"} />
               <Metric title={compare ? "Δ NPV: A − B" : "Multiple of Money"} value={compare ? formatCurrency(statsA.npv - statsB.npv) : formatMultiple(statsA.multiple)} sub={compare ? "At selected rate" : "Cash Returned / Cash Invested"} />
-              <Metric title={compare ? "Incremental IRR" : "Duration A"} value={compare ? (displayedIncrementalIrr.value === null ? "None" : pct.format(displayedIncrementalIrr.value)) : formatPercent(statsA.duration)} multiple={compare && displayedIncrementalIrr.multiple && displayedIncrementalIrr.value !== null} sub={compare ? "Crossover rate where NPV A = NPV B" : "% decline in NPV per 1% rate increase"} />
+              <Metric title={compare ? "Incremental IRR" : "Duration A"} value={compare ? (displayedIncrementalIrr.value === null ? "None" : (displayedIncrementalIrr.label ?? pct.format(displayedIncrementalIrr.value))) : formatPercent(statsA.duration)} multiple={compare && displayedIncrementalIrr.multiple && displayedIncrementalIrr.value !== null} sub={compare ? "Rate where NPV A = NPV B" : "% decline in NPV per 1% rate increase"} />
             </div>
 
             <div className="card mainChartCard">
